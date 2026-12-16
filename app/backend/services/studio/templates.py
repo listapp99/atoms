@@ -71,7 +71,21 @@ TEMPLATES: List[Template] = [
     Template(
         id="dashboard",
         label="数据看板",
-        triggers=("看板数据", "统计", "报表", "指标", "图表", "仪表盘", "趋势"),
+        triggers=(
+            "看板数据",
+            "统计",
+            "报表",
+            "指标",
+            "图表",
+            "仪表盘",
+            "趋势",
+            "柱状图",
+            "折线图",
+            "销售额",
+            "营收",
+            "订单数",
+            "客单价",
+        ),
         scaffold="标题与时间范围 → 关键指标卡 → 趋势图（纯 DOM 或 SVG）→ 明细表",
         data_hint="series[{label,value}]；指标由 series 汇总得出",
         interaction_hint="切换时间范围、按维度筛选、指标与图表同步更新",
@@ -95,18 +109,32 @@ TEMPLATES: List[Template] = [
 _BY_ID: Dict[str, Template] = {template.id: template for template in TEMPLATES}
 
 
+def _score(prompt: str, template: Template) -> int:
+    """Sum the length of every distinct trigger that appears in the prompt.
+
+    Summing (instead of picking the single longest hit) keeps specific templates
+    ahead of ones that merely share a generic word: a sales dashboard mentions
+    销售额/订单数/客单价, so it outranks the lone 看板 hit from the kanban list.
+    """
+    total = 0
+    for trigger in template.triggers:
+        if trigger.lower() in prompt:
+            total += len(trigger)
+    return total
+
+
 def match_template(prompt: str, explicit_id: str | None = None) -> Template:
-    """Resolve a template by explicit id, then by longest trigger hit, else generic."""
+    """Resolve a template by explicit id, then by highest trigger score, else generic."""
     if explicit_id and explicit_id in _BY_ID:
         return _BY_ID[explicit_id]
 
     lowered = prompt.lower()
     best: Template | None = None
-    best_length = 0
+    best_score = 0
     for template in TEMPLATES:
-        for trigger in template.triggers:
-            if trigger.lower() in lowered and len(trigger) > best_length:
-                best, best_length = template, len(trigger)
+        score = _score(lowered, template)
+        if score > best_score:
+            best, best_score = template, score
     return best or _BY_ID["generic"]
 
 

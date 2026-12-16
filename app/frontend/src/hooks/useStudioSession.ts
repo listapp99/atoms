@@ -70,12 +70,26 @@ export function useStudioSession() {
         setTurns(buildTurnsFromState(state, last.prompt));
         activeIdRef.current = state.id;
         if (!isTerminal(state.status)) {
+          // A refresh mid-run re-enters the same generation; the backend resumes
+          // from its persisted plan, so the UI keeps polling instead of idling.
           settledRef.current = false;
-          void runGeneration(state.id)
-            .then((final) => {
-              if (!cancelled) setGeneration(final);
-            })
-            .catch(() => undefined);
+          setBusy(true);
+          void (async () => {
+            try {
+              const final = await runGeneration(state.id);
+              if (cancelled) return;
+              setGeneration(final);
+              if (isTerminal(final.status)) {
+                settledRef.current = true;
+                setBusy(false);
+                setTurns(buildTurnsFromState(final, last.prompt));
+              }
+            } catch {
+              // The run may live in another worker; polling keeps reading the
+              // persisted state until it becomes terminal.
+              if (!cancelled) void poll(state.id, last.prompt);
+            }
+          })();
         }
       } catch {
         writeLastSession(null);
@@ -90,13 +104,15 @@ export function useStudioSession() {
     };
   }, []);
 
-  const poll = useCallback(async (generationId: number) => {
+  const poll = useCallback(async (generationId: number, prompt: string) => {
     try {
       const state = await fetchGenerationState(generationId);
       if (activeIdRef.current !== generationId || settledRef.current) return;
       setGeneration(state);
-      if (isTerminal(state.status) && state.status !== 'running') {
+      if (isTerminal(state.status)) {
         settledRef.current = true;
+        setBusy(false);
+        setTurns(buildTurnsFromState(state, prompt));
       }
     } catch {
       /* transient polling failure — the next tick retries */
@@ -105,10 +121,10 @@ export function useStudioSession() {
 
   useEffect(() => {
     if (!busy || !session) return;
-    const generationId = session.generationId;
+    const { generationId, prompt } = session;
     const timer = window.setInterval(() => {
       if (document.hidden) return;
-      void poll(generationId);
+      void poll(generationId, prompt);
     }, POLL_INTERVAL);
     return () => window.clearInterval(timer);
   }, [busy, session, poll]);

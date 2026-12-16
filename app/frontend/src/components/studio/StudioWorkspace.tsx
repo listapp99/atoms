@@ -191,13 +191,7 @@ export function StudioWorkspace() {
               </Button>
             </div>
 
-            <div
-              className={cn(
-                'min-h-0 flex-1 lg:block',
-                previewCollapsed ? 'hidden' : 'block',
-                previewCollapsed ? 'lg:block' : '',
-              )}
-            >
+            <div className={cn('min-h-0 flex-1 lg:block', previewCollapsed ? 'hidden' : 'block')}>
               {showCode ? (
                 <CodePanel generation={generation} onBack={() => setShowCode(false)} />
               ) : (

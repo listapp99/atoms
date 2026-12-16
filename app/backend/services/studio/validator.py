@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from typing import List
 
 MAX_BYTES = 256 * 1024
-MIN_BODY_TEXT = 120
+# Guards against a blank page only. A timer or calculator legitimately ships a
+# handful of words, so the floor stays low and structural checks carry the rest.
+MIN_BODY_TEXT = 8
 
 _EXTERNAL_REF = re.compile(r"""(?:src|href|action)\s*=\s*["']?\s*(?:https?:)?//""", re.IGNORECASE)
 _CSS_URL = re.compile(r"url\(\s*['\"]?(?:https?:)?//", re.IGNORECASE)

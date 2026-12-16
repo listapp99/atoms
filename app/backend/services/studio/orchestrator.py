@@ -2,14 +2,19 @@
 
 Stage contract (persisted on every step so the UI can poll real progress):
 0 understand -> 1 plan -> 2 compose -> 3 generate -> 4 validate
+
+A run is resumable: the pipeline writes each stage to the database, so a browser
+refresh (or a dropped connection) can re-enter the same generation and continue
+from the persisted plan instead of waiting for a stale timeout.
 """
 
 import asyncio
 import json
 import logging
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 from core.database import db_manager
 from models.studio_generations import StudioGenerations
@@ -32,8 +37,18 @@ STAGE_LABELS = {
 TOTAL_BUDGET = 150
 PLAN_TIMEOUT = 40
 CODE_TIMEOUT = 100
-STALE_SECONDS = 180
+# Long model calls emit no progress on their own, so a heartbeat keeps the row
+# fresh; the stale window stays well under TOTAL_BUDGET to bound stuck runs.
+HEARTBEAT_SECONDS = 20
+STALE_SECONDS = 75
 MAX_GENERATIONS_PER_REQUIREMENT = 12
+RATE_LIMIT_PER_MINUTE = 3
+RATE_WINDOW_SECONDS = 60.0
+
+QUOTA_MESSAGE = "AI 额度不足，暂时无法生成。请稍后重试，或联系支持补充额度。"
+
+# generation ids this worker is actively advancing (guards against double runs)
+_ACTIVE_RUNS: set[int] = set()
 
 
 class StudioError(Exception):
@@ -41,6 +56,62 @@ class StudioError(Exception):
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+
+
+class RunGuard:
+    """Per-visitor concurrency and submission-rate protection.
+
+    The guard lives in process memory: it is the smallest thing that satisfies
+    the "one run at a time, three submissions a minute" product rule without
+    adding a new table. A reservation expires on its own lease, so a crashed
+    request cannot lock a visitor out forever.
+    """
+
+    def __init__(self, lease_seconds: float) -> None:
+        self.lease_seconds = lease_seconds
+        self._active: Dict[str, int] = {}
+        self._since: Dict[int, float] = {}
+        self._starts: Dict[str, Deque[float]] = {}
+
+    def _expire(self, visitor_id: str) -> None:
+        generation_id = self._active.get(visitor_id)
+        if generation_id is None:
+            return
+        claimed_at = self._since.get(generation_id, 0.0)
+        if time.monotonic() - claimed_at > self.lease_seconds:
+            self._active.pop(visitor_id, None)
+            self._since.pop(generation_id, None)
+
+    def check_submission(self, visitor_id: str) -> None:
+        now = time.monotonic()
+        self._expire(visitor_id)
+        if visitor_id in self._active:
+            raise StudioError(429, "上一条需求还在生成，请等它完成后再提交")
+        starts = self._starts.setdefault(visitor_id, deque())
+        while starts and now - starts[0] > RATE_WINDOW_SECONDS:
+            starts.popleft()
+        if len(starts) >= RATE_LIMIT_PER_MINUTE:
+            raise StudioError(429, "提交太频繁了，请等一分钟后再试")
+        starts.append(now)
+
+    def claim(self, visitor_id: str, generation_id: int) -> None:
+        self._expire(visitor_id)
+        current = self._active.get(visitor_id)
+        if current is not None and current != generation_id:
+            raise StudioError(429, "上一条需求还在生成，请等它完成后再提交")
+        self._active[visitor_id] = generation_id
+        self._since[generation_id] = time.monotonic()
+
+    def release(self, visitor_id: str, generation_id: int) -> None:
+        if self._active.get(visitor_id) == generation_id:
+            self._active.pop(visitor_id, None)
+        self._since.pop(generation_id, None)
+
+    def is_active(self, generation_id: int) -> bool:
+        return generation_id in self._since
+
+
+guard = RunGuard(lease_seconds=TOTAL_BUDGET + 30)
 
 
 def _now() -> datetime:
@@ -68,6 +139,23 @@ def _load_plan(raw: Optional[str]) -> Optional[Dict]:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _is_quota_error(exc: BaseException) -> bool:
+    """Detect an exhausted AI balance so users get a business error, not a traceback name."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    markers = ("insufficient_ai_balance", "insufficient balance", "balance is insufficient", "exceeded your current quota")
+    if any(marker in text for marker in markers):
+        return True
+    return getattr(exc, "status_code", None) == 403 and "balance" in text
+
+
+def _remaining(started: float) -> float:
+    """Seconds left in the whole-run budget; raises when the budget is spent."""
+    left = TOTAL_BUDGET - (time.monotonic() - started)
+    if left <= 1:
+        raise asyncio.TimeoutError
+    return left
+
+
 async def _mark(generation_id: int, **fields: Any) -> None:
     """Persist a stage transition in its own short session, then release it."""
     async with db_manager.session() as session:
@@ -79,6 +167,18 @@ async def _mark(generation_id: int, **fields: Any) -> None:
         await session.commit()
 
 
+async def _heartbeat(generation_id: int) -> None:
+    """Refresh updated_at while a long model call runs, so the run is not declared stale."""
+    while True:
+        await asyncio.sleep(HEARTBEAT_SECONDS)
+        try:
+            await _mark(generation_id, updated_at=_now())
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a missed beat is retried on the next tick
+            logger.debug("Heartbeat skipped for generation %s", generation_id, exc_info=True)
+
+
 async def prepare_generation(
     visitor_id: str,
     prompt: str,
@@ -86,6 +186,8 @@ async def prepare_generation(
     instruction: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create the requirement (if new) and a queued generation row."""
+    guard.check_submission(visitor_id)
+
     async with db_manager.session() as session:
         if requirement_id:
             requirement = await session.get(StudioRequirements, requirement_id)
@@ -156,6 +258,8 @@ async def _context(visitor_id: str, generation_id: int) -> Dict[str, Any]:
             "requirement_id": requirement.id,
             "version": generation.version,
             "status": generation.status,
+            "stage_index": generation.stage_index,
+            "plan_json": generation.plan_json,
             "prompt": requirement.prompt,
             "request_prompt": generation.request_prompt or requirement.prompt,
             "previous_plan": prior.plan_json if prior else None,
@@ -164,51 +268,90 @@ async def _context(visitor_id: str, generation_id: int) -> Dict[str, Any]:
 
 
 async def run_generation(visitor_id: str, generation_id: int) -> None:
-    """Execute the pipeline. Failures are persisted with a user-readable reason."""
+    """Execute (or resume) the pipeline. Failures are persisted with a readable reason."""
     started = time.monotonic()
     context = await _context(visitor_id, generation_id)
 
-    if context["status"] in ("running", "completed"):
+    if context["status"] == "completed":
         return
 
+    # Another coroutine in this worker is already advancing this exact task
+    # (duplicate poll, refresh while the first request is still alive).
+    if generation_id in _ACTIVE_RUNS:
+        return
+
+    try:
+        guard.claim(visitor_id, generation_id)
+    except StudioError as exc:
+        await _fail(generation_id, started, "rate_limited", exc.detail)
+        return
+
+    _ACTIVE_RUNS.add(generation_id)
+    heartbeat = asyncio.create_task(_heartbeat(generation_id))
+    try:
+        await _execute(visitor_id, generation_id, context, started)
+    finally:
+        heartbeat.cancel()
+        _ACTIVE_RUNS.discard(generation_id)
+        guard.release(visitor_id, generation_id)
+
+
+async def _execute(visitor_id: str, generation_id: int, context: Dict[str, Any], started: float) -> None:
     prompt = context["prompt"]
     request_prompt = context["request_prompt"]
     is_iteration = context["version"] > 1
     template = match_template(request_prompt)
 
-    await _mark(
-        generation_id,
-        status="running",
-        stage="understand",
-        stage_index=0,
-        error_code=None,
-        error_message=None,
-        model="claude-opus-4.6",
-    )
+    # A run that was already past planning resumes from its persisted plan.
+    resumed_plan = _load_plan(context["plan_json"]) if context["status"] in ("running", "interrupted") else None
 
-    try:
-        plan = await asyncio.wait_for(
-            create_plan(
-                request_prompt,
-                template,
-                previous_plan=context["previous_plan"],
-                previous_code=context["previous_code"],
-            ),
-            timeout=PLAN_TIMEOUT,
-        )
+    if resumed_plan is None:
         await _mark(
             generation_id,
-            stage="plan",
-            stage_index=1,
-            plan_json=json.dumps(plan, ensure_ascii=False),
+            status="running",
+            stage="understand",
+            stage_index=0,
+            error_code=None,
+            error_message=None,
+            model="claude-opus-4.6",
         )
+    else:
+        logger.info("Resuming generation %s from persisted plan", generation_id)
+        await _mark(
+            generation_id,
+            status="running",
+            stage="compose",
+            stage_index=2,
+            error_code=None,
+            error_message=None,
+            model="claude-opus-4.6",
+        )
+
+    try:
+        plan = resumed_plan
+        if plan is None:
+            plan = await asyncio.wait_for(
+                create_plan(
+                    request_prompt,
+                    template,
+                    previous_plan=context["previous_plan"],
+                    previous_code=context["previous_code"],
+                ),
+                timeout=min(PLAN_TIMEOUT, _remaining(started)),
+            )
+            await _mark(
+                generation_id,
+                stage="plan",
+                stage_index=1,
+                plan_json=json.dumps(plan, ensure_ascii=False),
+            )
 
         await _mark(generation_id, stage="compose", stage_index=2)
 
         previous_code = context["previous_code"] if is_iteration else None
         html, checks, repairs = await asyncio.wait_for(
             generate_html(request_prompt, plan, template, previous_code=previous_code),
-            timeout=CODE_TIMEOUT,
+            timeout=min(CODE_TIMEOUT, _remaining(started)),
         )
 
         await _mark(
@@ -256,8 +399,12 @@ async def run_generation(visitor_id: str, generation_id: int) -> None:
     except StudioError:
         raise
     except Exception as exc:  # noqa: BLE001 - any model/transport error must surface as a failed record
+        if _is_quota_error(exc):
+            logger.warning("Generation %s blocked by exhausted AI balance", generation_id)
+            await _fail(generation_id, started, "quota_exceeded", QUOTA_MESSAGE)
+            return
         logger.exception("Generation %s crashed", generation_id)
-        await _fail(generation_id, started, "model_error", f"生成失败：{type(exc).__name__}")
+        await _fail(generation_id, started, "model_error", "生成失败，请稍后重试")
 
 
 async def _fail(generation_id: int, started: float, code: str, message: str) -> None:
@@ -289,7 +436,11 @@ async def get_generation_state(visitor_id: str, generation_id: int) -> Dict[str,
         if row is None or row.visitor_id != visitor_id:
             raise StudioError(404, "找不到这次生成任务")
 
-        if row.status == "running" and row.updated_at is not None:
+        if (
+            row.status == "running"
+            and row.updated_at is not None
+            and generation_id not in _ACTIVE_RUNS
+        ):
             stale_before = _now() - timedelta(seconds=STALE_SECONDS)
             updated = row.updated_at
             if updated.tzinfo is None:

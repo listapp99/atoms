@@ -27,8 +27,23 @@ export function PreviewStage({ generation, busy, error, onRetry, onShowCode, sho
   const [frameKey, setFrameKey] = useState(0);
   const [expanded, setExpanded] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
+  // Keep the last rendered document visible while a new version is being
+  // generated or has failed, instead of blanking the sandbox.
+  const [lastCode, setLastCode] = useState<string | null>(null);
 
-  const code = generation?.status === 'completed' ? generation.code ?? null : null;
+  const completedCode = generation?.status === 'completed' ? generation.code ?? null : null;
+
+  useEffect(() => {
+    if (completedCode) setLastCode(completedCode);
+  }, [completedCode]);
+
+  // Starting a brand-new app must not inherit the previous app's frame.
+  useEffect(() => {
+    if (!generation) setLastCode(null);
+  }, [generation]);
+
+  const code = completedCode ?? lastCode;
+  const stale = Boolean(code) && !completedCode;
   const running = busy || generation?.status === 'running' || generation?.status === 'queued';
   const failed = generation?.status === 'failed' || generation?.status === 'interrupted';
 
@@ -220,13 +235,13 @@ export function PreviewStage({ generation, busy, error, onRetry, onShowCode, sho
         <span
           className={cn(
             'rounded-full px-2 py-0.5 text-[10px] uppercase tracking-[0.1em]',
-            code && 'bg-primary/10 text-foreground',
+            code && !running && !failed && 'bg-primary/10 text-foreground',
             running && 'bg-accent/12 text-accent',
             failed && 'bg-destructive/10 text-destructive',
             !code && !running && !failed && 'bg-secondary text-muted-foreground',
           )}
         >
-          {code ? '运行中' : running ? '生成中' : failed ? '未通过' : '待生成'}
+          {running ? (stale ? '生成中 · 上一版' : '生成中') : failed ? (stale ? '未通过 · 上一版' : '未通过') : code ? '运行中' : '待生成'}
         </span>
       </div>
     </div>
