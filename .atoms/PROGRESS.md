@@ -23,7 +23,7 @@ Prompt-to-App 工作台 Demo：自然语言需求 → 智能体编排可视化 �
 | ID | Task | Assignee | Status | Deps |
 |----|------|----------|--------|------|
 | T1 | PRD：目标对齐、用户故事、范围、验收标准 | Emma | done | - |
-| T2 | 系统设计：模块、数据模型、接口契约 | Bob | pending | T1 |
+| T2 | 系统设计：模块、数据模型、接口契约 | Bob | done | T1 |
 | T3 | 前端工作台：首屏/需求输入/编排时间线/代码流/预览 | Alex | pending | T2 |
 | T4 | 后端：需求记录与生成版本表、匿名身份 | Alex | pending | T2 |
 | T5 | 后端：AI 代码生成接口（流式或轮询）与自检 | Alex | pending | T4 |
