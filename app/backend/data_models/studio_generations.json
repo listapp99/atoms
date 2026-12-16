@@ -1,0 +1,83 @@
+{
+  "title": "studio_generations",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "integer"
+    },
+    "requirement_id": {
+      "type": "integer"
+    },
+    "visitor_id": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "version": {
+      "type": "integer"
+    },
+    "status": {
+      "type": "string",
+      "maxLength": 24
+    },
+    "stage": {
+      "type": "string",
+      "maxLength": 24
+    },
+    "stage_index": {
+      "type": "integer"
+    },
+    "request_prompt": {
+      "type": "string",
+      "format": "text"
+    },
+    "plan_json": {
+      "type": "string",
+      "format": "text"
+    },
+    "code": {
+      "type": "string",
+      "format": "text"
+    },
+    "code_lines": {
+      "type": "integer"
+    },
+    "checks_json": {
+      "type": "string",
+      "format": "text"
+    },
+    "model": {
+      "type": "string",
+      "maxLength": 48
+    },
+    "error_code": {
+      "type": "string",
+      "maxLength": 32
+    },
+    "error_message": {
+      "type": "string",
+      "maxLength": 300
+    },
+    "duration_ms": {
+      "type": "integer"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "read_only": true
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time",
+      "read_only": true
+    }
+  },
+  "required": [
+    "requirement_id",
+    "visitor_id",
+    "version",
+    "status",
+    "stage",
+    "stage_index"
+  ],
+  "create_only": false
+}

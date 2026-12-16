@@ -1,0 +1,40 @@
+{
+  "title": "studio_requirements",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "integer"
+    },
+    "visitor_id": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "title": {
+      "type": "string",
+      "maxLength": 120
+    },
+    "prompt": {
+      "type": "string",
+      "format": "text"
+    },
+    "latest_generation_id": {
+      "type": "integer"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "read_only": true
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time",
+      "read_only": true
+    }
+  },
+  "required": [
+    "visitor_id",
+    "title",
+    "prompt"
+  ],
+  "create_only": false
+}
